@@ -1,0 +1,50 @@
+#!/bin/bash
+set -euo pipefail
+
+BASE="/opt/remac/caja"
+VERSION="${1:-status}"
+
+case "$VERSION" in
+    status)
+        echo "Selected Caja runtime:"
+        readlink -f "$BASE/current"
+
+        echo
+        echo "Running Caja executable:"
+        PID=$(pgrep -o -x caja || true)
+
+        if [ -n "$PID" ]; then
+            readlink -f "/proc/$PID/exe"
+        else
+            echo "Caja is not running."
+        fi
+
+        exit 0
+        ;;
+
+    v1|v2)
+        ;;
+    *)
+        echo "Usage: caja-switch {v1|v2|status}"
+        exit 1
+        ;;
+esac
+
+TARGET="$BASE/$VERSION"
+
+if [ ! -x "$TARGET/bin/caja" ]; then
+    echo "Runtime unavailable: $TARGET"
+    exit 1
+fi
+
+echo "Verifying runtime integrity..."
+
+(
+    cd "$TARGET"
+    sha256sum -c manifest.sha256
+)
+
+sudo ln -sfn "$VERSION" "$BASE/current"
+
+echo "Selected runtime: $VERSION"
+echo "Log out or reboot to activate it."

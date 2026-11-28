@@ -1,0 +1,23 @@
+#!/bin/bash
+set -euo pipefail
+
+BASE="/opt/remac/caja"
+RUNTIME="$(readlink -f "$BASE/current")"
+
+case "$RUNTIME" in
+    "$BASE/v1")
+        unset CAJA_EXTENSION_DIRS
+        ;;
+    "$BASE/v2")
+        export CAJA_EXTENSION_DIRS=/usr/lib/x86_64-linux-gnu/caja/extensions-2.0
+        ;;
+    *)
+        echo "Invalid Caja runtime: $RUNTIME" >&2
+        exit 1
+        ;;
+esac
+
+export CAJA_TRANSPARENT_DESKTOP=1
+export LD_LIBRARY_PATH="$RUNTIME/lib"
+
+exec "$RUNTIME/bin/caja" "$@"

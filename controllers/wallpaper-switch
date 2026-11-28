@@ -1,0 +1,458 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+VERSION="1.1.0"
+
+LAUNCHER="$HOME/.local/bin/caja-transparent"
+FRESCO="/usr/bin/frescod"
+CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/fresco/config.toml"
+AUTOSTART_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/autostart"
+AUTOSTART="$AUTOSTART_DIR/io.github.dibbayajyotiroy.Fresco.desktop"
+BACKUP="$HOME/.local/share/fresco-backup"
+LOG="$BACKUP/frescod-runtime.log"
+RUNTIME="${XDG_RUNTIME_DIR:-$HOME/.cache}"
+
+mkdir -p "$BACKUP" "$RUNTIME"
+
+GREEN='\033[0;32m'
+YELLOW='\033[0;33m'
+RED='\033[0;31m'
+RESET='\033[0m'
+
+info() {
+    printf "${GREEN}[INFO]${RESET} %s\n" "$*"
+}
+
+warn() {
+    printf "${YELLOW}[WARN]${RESET} %s\n" "$*"
+}
+
+die() {
+    printf "${RED}[ERROR]${RESET} %s\n" "$*" >&2
+    exit 1
+}
+
+check_environment() {
+    [[ -n "${DISPLAY:-}" ]] ||
+        die "An active X11 display is required."
+
+    [[ -f "$LAUNCHER" ]] ||
+        die "Caja launcher not found: $LAUNCHER"
+
+    [[ -x "$FRESCO" ]] ||
+        die "Fresco executable not found."
+
+    [[ -f "$CONFIG" ]] ||
+        die "Fresco configuration not found."
+
+    for cmd in wmctrl xwininfo pgrep pkill flock python3 systemctl; do
+        command -v "$cmd" >/dev/null ||
+            die "Missing dependency: $cmd"
+    done
+
+    grep -qE '^export CAJA_TRANSPARENT_DESKTOP=[01]$' \
+        "$LAUNCHER" ||
+        die "Unexpected Caja launcher configuration."
+}
+
+configured_mode() {
+    if grep -qx 'export CAJA_TRANSPARENT_DESKTOP=1' "$LAUNCHER"; then
+        echo animated
+    elif grep -qx 'export CAJA_TRANSPARENT_DESKTOP=0' "$LAUNCHER"; then
+        echo static
+    else
+        echo unknown
+    fi
+}
+
+desktop_window() {
+    wmctrl -lx 2>/dev/null |
+        awk '/desktop_window.Caja/ {print $1; exit}'
+}
+
+desktop_depth() {
+    local win
+    win="$(desktop_window)"
+
+    if [[ -n "$win" ]]; then
+        xwininfo -id "$win" 2>/dev/null |
+            awk '/Depth:/ {print $2; exit}'
+    fi
+}
+
+set_transparency() {
+    local value="$1"
+
+    cp -a "$LAUNCHER" "$BACKUP/caja-transparent.before-switch"
+
+    sed -i -E \
+        "s/^export CAJA_TRANSPARENT_DESKTOP=[01]$/export CAJA_TRANSPARENT_DESKTOP=$value/" \
+        "$LAUNCHER"
+
+    bash -n "$LAUNCHER"
+}
+
+restart_caja() {
+    local expected_depth="$1"
+    local old_pid new_pid depth
+
+    old_pid="$(pgrep -u "$UID" -o -x caja || true)"
+
+    info "Restarting Caja..."
+
+    pkill -TERM -u "$UID" -x caja || true
+
+    for ((i=0; i<30; i++)); do
+        sleep 1
+
+        new_pid="$(pgrep -u "$UID" -o -x caja || true)"
+        depth="$(desktop_depth || true)"
+
+        if [[ -n "$new_pid" &&
+              "$new_pid" != "$old_pid" &&
+              "$depth" == "$expected_depth" ]]; then
+
+            info "Caja restarted successfully."
+            info "Caja PID: $new_pid"
+            info "Desktop depth: $depth-bit"
+            return 0
+        fi
+    done
+
+    warn "Caja did not reach the expected desktop state."
+    warn "Logging out and back in may be required."
+    return 1
+}
+
+stop_fresco() {
+    if ! pgrep -u "$UID" -x frescod >/dev/null; then
+        info "Fresco is already stopped."
+        return 0
+    fi
+
+    info "Stopping Fresco..."
+
+    pkill -TERM -u "$UID" -x frescod || true
+
+    for ((i=0; i<10; i++)); do
+        if ! pgrep -u "$UID" -x frescod >/dev/null; then
+            info "Fresco stopped."
+            return 0
+        fi
+
+        sleep 1
+    done
+
+    die "Fresco did not stop normally."
+}
+
+start_fresco() {
+    if pgrep -u "$UID" -x frescod >/dev/null; then
+        info "Fresco is already running."
+        return 0
+    fi
+
+    info "Starting Fresco V7..."
+
+    nohup env FRESCO_DISABLE_CAJA_MIRROR=1 \
+        "$FRESCO" >> "$LOG" 2>&1 < /dev/null 9>&- &
+
+    disown
+
+    sleep 3
+
+    if pgrep -u "$UID" -x frescod >/dev/null; then
+        info "Fresco started successfully."
+        return 0
+    fi
+
+    warn "Fresco failed to start. Check $LOG"
+    return 1
+}
+
+
+sync_autostart() {
+    local mode="$1"
+    local value
+
+    case "$mode" in
+        static) value=false ;;
+        animated) value=true ;;
+        *) return 1 ;;
+    esac
+
+    python3 - "$CONFIG" "$value" <<'PYCONFIG'
+import os
+import re
+import sys
+import stat
+import tempfile
+import tomllib
+from pathlib import Path
+
+path = Path(sys.argv[1])
+value = sys.argv[2]
+source = path.read_text()
+
+original = tomllib.loads(source)
+
+if type(original.get("autostart")) is not bool:
+    raise SystemExit("Invalid top-level autostart setting")
+
+# Only modify the top-level TOML setting.
+boundary = re.search(r"(?m)^\s*\[", source)
+end = boundary.start() if boundary else len(source)
+
+header, remainder = source[:end], source[end:]
+
+header, count = re.subn(
+    r"(?m)^([ \t]*autostart[ \t]*=[ \t]*)(true|false)([ \t]*(?:#.*)?)$",
+    lambda m: m.group(1) + value + m.group(3),
+    header
+)
+
+if count != 1:
+    raise SystemExit("Expected exactly one top-level autostart setting")
+
+updated = header + remainder
+expected = dict(original)
+expected["autostart"] = value == "true"
+
+if tomllib.loads(updated) != expected:
+    raise SystemExit("Unexpected configuration modification")
+
+fd, temp = tempfile.mkstemp(
+    prefix=".config.toml.",
+    dir=path.parent
+)
+
+try:
+    with os.fdopen(fd, "w") as f:
+        f.write(updated)
+    os.chmod(temp, stat.S_IMODE(path.stat().st_mode))
+    os.replace(temp, path)
+finally:
+    if os.path.exists(temp):
+        os.unlink(temp)
+PYCONFIG
+
+    if [[ "$mode" == static ]]; then
+        rm -f -- "$AUTOSTART"
+        info "Fresco login autostart disabled."
+    else
+        mkdir -p "$AUTOSTART_DIR"
+
+        cat > "$AUTOSTART" <<'DESKTOP'
+[Desktop Entry]
+Type=Application
+Name=Fresco Wallpaper
+Comment=Restores your live wallpaper on login
+Exec=/usr/bin/frescod
+X-GNOME-Autostart-Delay=3
+NoDisplay=true
+Terminal=false
+DESKTOP
+
+        info "Fresco login autostart enabled."
+    fi
+
+    systemctl --user daemon-reload
+}
+
+persistent_mode() {
+    local value
+
+    value="$(python3 - "$CONFIG" <<'PYCONFIG'
+import sys
+import tomllib
+
+with open(sys.argv[1], "rb") as f:
+    config = tomllib.load(f)
+
+print(str(config.get("autostart")).lower())
+PYCONFIG
+)"
+
+    if [[ "$value" == true && -f "$AUTOSTART" ]]; then
+        echo animated
+    elif [[ "$value" == false && ! -e "$AUTOSTART" ]]; then
+        echo static
+    else
+        echo inconsistent
+    fi
+}
+
+switch_static() {
+    if [[ "$(configured_mode)" == static &&
+          "$(desktop_depth || true)" == 24 ]] &&
+       ! pgrep -u "$UID" -x frescod >/dev/null; then
+        sync_autostart static ||
+            die "Failed to synchronize static autostart."
+        info "Static mode is already active."
+        return 0
+    fi
+
+    info "Switching to static wallpapers..."
+
+    stop_fresco
+    sync_autostart static ||
+        die "Failed to synchronize static autostart."
+    set_transparency 0
+
+    restart_caja 24 ||
+        die "Static mode configured, but Caja restart was not verified."
+
+    info "Static wallpaper mode activated."
+}
+
+switch_animated() {
+    if [[ "$(configured_mode)" == animated &&
+          "$(desktop_depth || true)" == 32 ]] &&
+       pgrep -u "$UID" -x frescod >/dev/null; then
+        sync_autostart animated ||
+            die "Failed to synchronize animated autostart."
+        info "Animated mode is already active."
+        return 0
+    fi
+
+    info "Switching to animated wallpapers..."
+
+    set_transparency 1
+
+    if ! restart_caja 32 ||
+       ! sync_autostart animated ||
+       ! start_fresco; then
+        warn "Animated mode failed. Attempting static recovery."
+
+        stop_fresco
+        sync_autostart static || warn "Autostart recovery failed."
+        set_transparency 0
+        restart_caja 24 || true
+
+        die "Animated mode could not be activated."
+    fi
+
+    info "Animated wallpaper mode activated."
+}
+
+show_status() {
+    local pid depth mode running persistent
+
+    mode="$(configured_mode)"
+    persistent="$(persistent_mode)"
+    depth="$(desktop_depth || true)"
+    pid="$(pgrep -u "$UID" -o -x caja || true)"
+
+    if pgrep -u "$UID" -x frescod >/dev/null; then
+        running=yes
+    else
+        running=no
+    fi
+
+    echo
+    echo "========================================"
+    echo " REMAC Wallpaper Switch v$VERSION"
+    echo "========================================"
+
+    printf "Configured mode : %s\n" "$mode"
+    printf "Login mode      : %s\n" "$persistent"
+    printf "Desktop depth   : %s\n" "${depth:-unknown}"
+    printf "Caja PID        : %s\n" "${pid:-not running}"
+    printf "Fresco running  : %s\n" "$running"
+
+    if [[ -n "$pid" ]]; then
+        printf "Caja executable : %s\n" \
+            "$(readlink -f "/proc/$pid/exe" || true)"
+    fi
+
+    if [[ "$running" == yes ]]; then
+        printf "Fresco PID      : %s\n" \
+            "$(pgrep -u "$UID" -o -x frescod)"
+    fi
+
+    echo "----------------------------------------"
+
+    if [[ "$mode" == animated &&
+          "$depth" == 32 &&
+          "$running" == yes ]]; then
+        info "Animated mode active."
+
+    elif [[ "$mode" == static &&
+            "$depth" == 24 &&
+            "$running" == no ]]; then
+        info "Static mode active."
+
+    else
+        warn "Runtime state and configured mode differ."
+    fi
+
+    if [[ "$mode" != "$persistent" ]]; then
+        warn "Login configuration differs from the selected mode."
+    else
+        info "Persistent configuration synchronized."
+    fi
+
+    echo "========================================"
+}
+
+show_help() {
+    cat <<HELP
+REMAC Wallpaper Switch v$VERSION
+
+Usage:
+  wallpaper-switch static
+  wallpaper-switch animated
+  wallpaper-switch toggle
+  wallpaper-switch status
+  wallpaper-switch help
+  wallpaper-switch --version
+
+Switches between native static and animated wallpapers
+without replacing Caja or Fresco binaries.
+
+HELP
+}
+
+ACTION="${1:-status}"
+
+case "$ACTION" in
+    help|-h|--help)
+        show_help
+        exit 0
+        ;;
+    --version)
+        echo "$VERSION"
+        exit 0
+        ;;
+esac
+
+check_environment
+
+exec 9>"$RUNTIME/remac-wallpaper-switch.lock"
+
+flock -n 9 ||
+    die "Another wallpaper switch operation is running."
+
+case "$ACTION" in
+    static)
+        switch_static
+        ;;
+    animated)
+        switch_animated
+        ;;
+    toggle)
+        case "$(configured_mode)" in
+            animated) switch_static ;;
+            static) switch_animated ;;
+            *) die "Unknown wallpaper mode." ;;
+        esac
+        ;;
+    status)
+        show_status
+        ;;
+    *)
+        show_help
+        exit 1
+        ;;
+esac
