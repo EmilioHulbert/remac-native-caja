@@ -195,6 +195,27 @@ caja_desktop_window_new (CajaApplication *application,
 
     /* Special sawmill setting*/
     GdkWindow *gdkwin;
+
+    /* Optional native transparency for live wallpapers. */
+    if (g_strcmp0 (g_getenv ("CAJA_TRANSPARENT_DESKTOP"), "1") == 0) {
+        GdkVisual *visual = gdk_screen_get_rgba_visual (screen);
+
+        if (visual != NULL && gdk_screen_is_composited (screen)) {
+            gtk_widget_set_visual (GTK_WIDGET (window), visual);
+            gtk_widget_set_app_paintable (GTK_WIDGET (window), TRUE);
+
+            g_object_set_data (
+                G_OBJECT (window),
+                "native-transparent-desktop",
+                GINT_TO_POINTER (1)
+            );
+
+            g_message ("Caja: native transparent desktop enabled");
+        } else {
+            g_warning ("Caja: RGBA visual or compositor unavailable");
+        }
+    }
+
     gtk_widget_realize (GTK_WIDGET (window));
     gdkwin = gtk_widget_get_window (GTK_WIDGET (window));
     if (gdk_window_ensure_native (gdkwin)) {
@@ -312,7 +333,19 @@ static gboolean
 draw (GtkWidget *widget,
       cairo_t   *cr)
 {
-    eel_background_draw (widget, cr);
+    if (g_object_get_data (
+            G_OBJECT (widget),
+            "native-transparent-desktop") != NULL) {
+
+        cairo_save (cr);
+        cairo_set_operator (cr, CAIRO_OPERATOR_SOURCE);
+        cairo_set_source_rgba (cr, 0.0, 0.0, 0.0, 0.0);
+        cairo_paint (cr);
+        cairo_restore (cr);
+
+    } else {
+        eel_background_draw (widget, cr);
+    }
 
     return GTK_WIDGET_CLASS (caja_desktop_window_parent_class)->draw (widget, cr);
 }
