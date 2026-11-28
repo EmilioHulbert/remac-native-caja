@@ -83,6 +83,30 @@ static GList *desktop_bg_objects = NULL;
 
 G_DEFINE_TYPE_WITH_PRIVATE (EelBackground, eel_background, G_TYPE_OBJECT)
 
+
+/*
+ * Native transparent desktops delegate wallpaper rendering
+ * to an external wallpaper provider.
+ */
+static gboolean
+uses_native_transparent_desktop (EelBackground *self)
+{
+    GtkWidget *widget;
+
+    if (!self->details->is_desktop)
+        return FALSE;
+
+    widget = self->details->widget;
+
+    if (widget == NULL)
+        return FALSE;
+
+    return g_object_get_data (
+        G_OBJECT (widget),
+        "native-transparent-desktop"
+    ) != NULL;
+}
+
 static void
 free_fade (EelBackground *self)
 {
@@ -331,6 +355,9 @@ eel_background_ensure_realized (EelBackground *self)
     GtkStyleContext *style;
     GdkRGBA *c;
 
+    if (uses_native_transparent_desktop (self))
+        return FALSE;
+
     /* Set the default color */
     style = gtk_widget_get_style_context (self->details->widget);
     gtk_style_context_save (style);
@@ -379,6 +406,9 @@ eel_background_draw (GtkWidget *widget,
     GdkRGBA color;
     int width, height;
 
+    if (uses_native_transparent_desktop (self))
+        return;
+
     if (self->details->fade != NULL &&
         mate_bg_crossfade_is_started (self->details->fade))
     {
@@ -412,6 +442,9 @@ set_root_surface (EelBackground *self,
                   GdkWindow     *window,
                   GdkScreen     *screen)
 {
+    if (uses_native_transparent_desktop (self))
+        return;
+
     eel_background_ensure_realized (self);
 
     if (self->details->use_common_surface) {
@@ -433,6 +466,9 @@ init_fade (EelBackground *self)
     GSettings *mate_background_preferences;
     GtkWidget *widget = self->details->widget;
     gboolean do_fade;
+
+    if (uses_native_transparent_desktop (self))
+        return;
 
     if (!self->details->is_desktop || widget == NULL || !gtk_widget_get_realized (widget)) {
         return;
@@ -524,6 +560,11 @@ eel_background_set_up_widget (EelBackground *self)
     GtkWidget *widget = self->details->widget;
 
     gboolean in_fade = FALSE;
+
+    if (uses_native_transparent_desktop (self)) {
+        gtk_widget_queue_draw (widget);
+        return;
+    }
 
     if (!gtk_widget_get_realized (widget))
         return;
